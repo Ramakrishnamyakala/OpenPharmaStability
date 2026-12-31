@@ -9,6 +9,7 @@ through the same normalization pipeline.
 """
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 import pandas as pd
@@ -56,6 +57,49 @@ def load_csv(path: str) -> pd.DataFrame:
     #   - no index column in the source file
     #   - empty strings -> NaN so downstream ``isna()`` checks are uniform
     return pd.read_csv(p, encoding="utf-8", index_col=False, na_values=[""])
+
+
+def load_strict_csv(path: str) -> pd.DataFrame:
+    """Load a CSV and enforce the opt-in strict stability-data schema.
+
+    Unlike :func:`load_csv`, this requires the eight strict columns and
+    validates row content, including duplicate raw header names before pandas
+    can rename them. The existing raw loader and analysis APIs remain unchanged
+    for callers that need the more general CSV behavior.
+    """
+    csv_path = Path(path)
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV not found: {path}")
+    if not csv_path.is_file():
+        raise IsADirectoryError(f"CSV path is not a file: {path}")
+
+    _reject_duplicate_csv_headers(csv_path)
+
+    from openpharmastability.data.schema import validate_strict_csv
+
+    return validate_strict_csv(load_csv(path))
+
+
+def _reject_duplicate_csv_headers(path: Path) -> None:
+    """Reject repeated source header names before pandas mangles them."""
+    with path.open("r", encoding="utf-8", newline="") as source:
+        reader = csv.reader(source)
+        header = next((row for row in reader if row), None)
+
+    if header is None:
+        return  # Let load_csv preserve pandas' EmptyDataError behavior.
+
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for name in header:
+        if name in seen:
+            duplicates.add(name)
+        seen.add(name)
+    if duplicates:
+        raise ValueError(
+            "strict CSV contains duplicate raw header name(s): "
+            f"{sorted(duplicates)!r}"
+        )
 
 
 def load_table(
@@ -114,4 +158,4 @@ def load_table(
     )
 
 
-__all__ = ["load_csv", "load_table"]
+__all__ = ["load_csv", "load_strict_csv", "load_table"]

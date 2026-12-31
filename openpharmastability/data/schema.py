@@ -1,8 +1,9 @@
-"""Schema validation and attribute/condition selection.
+"""Strict CSV validation and attribute/condition selection.
 
-The :func:`validate_and_select` function is the single contract-enforcing
-step between "raw CSV" and "everything downstream assumes the data look
-exactly like this." It performs five jobs in order:
+The opt-in :func:`validate_strict_csv` boundary validates all eight fields of
+the strict CSV schema. The existing :func:`validate_and_select` function is
+the analysis contract step; it accepts the more general input shape used by
+existing CSV/XLSX workflows and performs five jobs in order:
 
 1. **Column check.** Every name in :data:`contracts.REQUIRED_COLUMNS` must
    be present, and at least one of ``lower_spec``/``upper_spec`` must
@@ -54,6 +55,173 @@ _SPEC_COLUMNS = ("lower_spec", "upper_spec")
 _REPLICATE_POLICIES = frozenset(
     {"individual", "mean_by_batch_time", "technical_replicates_average"}
 )
+
+# Required columns for the opt-in strict CSV boundary.
+STRICT_CSV_COLUMNS = (
+    "batch",
+    "condition",
+    "time_months",
+    "attribute",
+    "value",
+    "lower_spec",
+    "upper_spec",
+    "direction",
+)
+
+_STRICT_TEXT_COLUMNS = ("batch", "condition", "attribute")
+_STRICT_NUMERIC_COLUMNS = ("time_months", "value", "lower_spec", "upper_spec")
+_STRICT_DIRECTIONS = frozenset(direction.value for direction in Direction)
+
+
+def validate_strict_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Validate and normalize a frame against the strict CSV schema.
+
+    Required columns are ``batch``, ``condition``, ``time_months``,
+    ``attribute``, ``value``, ``lower_spec``, ``upper_spec``, and
+    ``direction``. Extra columns are preserved. Required text fields must be
+    nonblank; conditions are normalized; numeric fields must be finite.
+    Blank spec cells are permitted when the declared direction has the
+    applicable finite limit: decreasing requires ``lower_spec``, increasing
+    requires ``upper_spec``, bidirectional requires both, and unknown
+    requires at least one.
+
+    Supported direction values are exactly ``decreasing``, ``increasing``,
+    ``bidirectional``, and ``unknown``. In particular, ``two-sided`` is not a
+    supported value; use ``bidirectional`` when both limits govern.
+
+    Raises:
+        TypeError: If ``df`` is not a pandas DataFrame.
+        ValueError: If required columns are absent or row data are invalid.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("strict CSV validation requires a pandas DataFrame")
+
+    missing = [column for column in STRICT_CSV_COLUMNS if column not in df.columns]
+    if missing:
+        raise ValueError(
+            "strict CSV is missing required column(s): "
+            f"{missing}. Required columns are {list(STRICT_CSV_COLUMNS)}."
+        )
+
+    duplicated = [
+        column for column in STRICT_CSV_COLUMNS
+        if list(df.columns).count(column) > 1
+    ]
+    if duplicated:
+        raise ValueError(
+            f"strict CSV contains duplicate required column(s): {duplicated}"
+        )
+    if df.empty:
+        raise ValueError("strict CSV must contain at least one data row")
+
+    normalized = df.copy()
+    errors: list[str] = []
+
+    for column in _STRICT_TEXT_COLUMNS:
+        cleaned: list[str | None] = []
+        for position, value in enumerate(df[column].tolist()):
+            row_number = position + 2  # CSV header is row 1.
+            if _is_blank_cell(value):
+                errors.append(f"row {row_number}: {column} must not be blank")
+                cleaned.append(None)
+                continue
+            text = str(value).strip()
+            if column == "condition":
+                try:
+                    text = parse_condition(text)
+                except ValueError as exc:
+                    errors.append(
+                        f"row {row_number}: invalid condition {value!r}: {exc}"
+                    )
+            cleaned.append(text)
+        normalized[column] = cleaned
+
+    directions: list[str | None] = []
+    for position, value in enumerate(df["direction"].tolist()):
+        row_number = position + 2
+        if _is_blank_cell(value):
+            errors.append(f"row {row_number}: direction must not be blank")
+            directions.append(None)
+            continue
+        direction = str(value).strip()
+        if direction not in _STRICT_DIRECTIONS:
+            errors.append(
+                f"row {row_number}: unsupported direction {value!r}; "
+                f"expected one of {sorted(_STRICT_DIRECTIONS)!r}"
+            )
+        directions.append(direction)
+    normalized["direction"] = directions
+
+    for column in _STRICT_NUMERIC_COLUMNS:
+        raw_values = df[column]
+        blank_values = raw_values.map(_is_blank_cell)
+        numeric_values = pd.to_numeric(
+            raw_values.mask(blank_values), errors="coerce"
+        )
+        for position, (raw, value, is_blank) in enumerate(
+            zip(raw_values.tolist(), numeric_values.tolist(), blank_values.tolist())
+        ):
+            row_number = position + 2
+            if is_blank:
+                if column in ("time_months", "value"):
+                    errors.append(f"row {row_number}: {column} must not be blank")
+                continue
+            if pd.isna(value) or not np.isfinite(float(value)):
+                errors.append(
+                    f"row {row_number}: {column} must be a finite number, "
+                    f"got {raw!r}"
+                )
+        normalized[column] = numeric_values
+
+    for position in range(len(normalized)):
+        row_number = position + 2
+        direction = normalized["direction"].iloc[position]
+        lower = normalized["lower_spec"].iloc[position]
+        upper = normalized["upper_spec"].iloc[position]
+        has_lower = pd.notna(lower) and np.isfinite(float(lower))
+        has_upper = pd.notna(upper) and np.isfinite(float(upper))
+
+        if direction == Direction.DECREASING.value and not has_lower:
+            errors.append(
+                f"row {row_number}: decreasing direction requires a finite "
+                "lower_spec"
+            )
+        elif direction == Direction.INCREASING.value and not has_upper:
+            errors.append(
+                f"row {row_number}: increasing direction requires a finite "
+                "upper_spec"
+            )
+        elif direction == Direction.BIDIRECTIONAL.value and not (
+            has_lower and has_upper
+        ):
+            errors.append(
+                f"row {row_number}: bidirectional direction requires finite "
+                "lower_spec and upper_spec"
+            )
+        elif direction == Direction.UNKNOWN.value and not (has_lower or has_upper):
+            errors.append(
+                f"row {row_number}: unknown direction requires at least one "
+                "finite spec limit"
+            )
+
+        if has_lower and has_upper and float(lower) > float(upper):
+            errors.append(
+                f"row {row_number}: lower_spec must not exceed upper_spec"
+            )
+
+    if errors:
+        raise ValueError(
+            "strict CSV validation failed:\n"
+            + "\n".join(f" - {error}" for error in errors)
+        )
+    return normalized
+
+
+def _is_blank_cell(value: Any) -> bool:
+    """Return whether a scalar CSV cell is null or whitespace-only."""
+    return bool(pd.isna(value)) or (
+        isinstance(value, str) and not value.strip()
+    )
 
 
 def validate_and_select(
@@ -406,4 +574,4 @@ def _first_finite(
     return float(distinct[0])
 
 
-__all__ = ["validate_and_select"]
+__all__ = ["STRICT_CSV_COLUMNS", "validate_strict_csv", "validate_and_select"]

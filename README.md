@@ -76,6 +76,24 @@ an HTML report and a JSON decision record:
 | Supported shelf life | **17 months** (floor-rounded) |
 | Governing batch | B2 |
 
+### Strict CSV validation (opt-in)
+
+Call `openpharmastability.data.load_strict_csv(path)` to validate a CSV before
+passing it to another workflow, or use
+`openpharmastability.data.validate_strict_csv(frame)` for an in-memory
+DataFrame. The strict boundary requires `batch`, `condition`,
+`time_months`, `attribute`, `value`, `lower_spec`, `upper_spec`, and
+`direction`; extra columns are preserved. It checks nonblank text, parseable
+conditions, finite numeric values, duplicate raw headers, and reports invalid
+source rows. The existing `load_csv` and analysis APIs remain unchanged.
+
+Allowed `direction` values are exactly `decreasing`, `increasing`,
+`bidirectional`, and `unknown`. `two-sided` is not an allowed value; use
+`bidirectional`. A decreasing row requires a finite `lower_spec`, an increasing
+row requires a finite `upper_spec`, and a bidirectional row requires both.
+Unknown direction requires at least one finite spec. The unused opposite-side
+spec may be blank for decreasing/increasing rows.
+
 The full artifacts for this exact run — the
 [`HTML report`](site-sample/sample-report.html),
 [`print-ready PDF`](site-sample/sample-report.pdf), and
